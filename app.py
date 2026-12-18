@@ -256,6 +256,26 @@ def hesapla_yol_riski(
     buz_puan = 1 if sicaklik_c <= -10 else 0
 
     skor = tip_puan + kar_puan + ruzgar_puan + rakim_puan + buz_puan
+    bilesenler = {
+        "yol_tipi": tip_puan,
+        "kar": kar_puan,
+        "ruzgar": ruzgar_puan,
+        "rakim": rakim_puan,
+        "buzlanma": buz_puan,
+    }
+    gerekceler = []
+    if tip_puan:
+        gerekceler.append(f"{tip or 'Bilinmeyen'} yol tipi +{tip_puan}")
+    if kar_puan:
+        gerekceler.append(f"Kar kalınlığı {kar_cm:g} cm +{kar_puan}")
+    if ruzgar_puan:
+        gerekceler.append(f"Rüzgâr {ruzgar_kmh:g} km/sa +{ruzgar_puan}")
+    if rakim_puan:
+        gerekceler.append(f"Yüksek rakım {rakim_m:g} m +{rakim_puan}")
+    if buz_puan:
+        gerekceler.append(f"Don/buzlanma riski {sicaklik_c:g} °C +{buz_puan}")
+    if not gerekceler:
+        gerekceler.append("Risk eşiklerini artıran bir bileşen yok")
 
     if skor >= 5:
         hesaplanan_durum = "kapali"
@@ -268,12 +288,16 @@ def hesapla_yol_riski(
     if manuel_durum in GECERLI_DURUMLAR:
         if manuel_durum == "kapali":
             durum = "kapali"
+            gerekceler.append("Yetkili manuel kapatma kararı")
         elif manuel_durum == "riskli":
             durum = ONCELIK_DURUM[max(DURUM_ONCELIK[hesaplanan_durum], DURUM_ONCELIK["riskli"])]
+            gerekceler.append("Yetkili manuel risk uyarısı")
 
     return {
         "yol_id": yol.get("id"),
         "skor": skor,
+        "bilesenler": bilesenler,
+        "gerekceler": gerekceler,
         "hesaplanan_durum": hesaplanan_durum,
         "durum": durum,
         "manuel_durum": manuel_durum,
@@ -316,8 +340,45 @@ def hesapla_tum_yol_riskleri(
             "hesaplanan_durum": risk["hesaplanan_durum"],
             "durum": risk["durum"],
             "manuel_durum": risk["manuel_durum"],
+            "bilesenler": risk["bilesenler"],
+            "gerekceler": risk["gerekceler"],
         })
     return sonuc
+
+
+def hesapla_risk_takvimi(
+    yollar: list[dict],
+    hava_data: Optional[dict | list] = None,
+    manuel_durumlar: Optional[dict[str, str]] = None,
+) -> list[dict]:
+    """24 saatlik risk görünümü; eksik hava verisini tahmin etmek yerine işaretler."""
+    data = hava_data if hava_data is not None else _hava_oku()
+    manuel_durumlar = manuel_durumlar or {}
+    takvim = []
+    for saat in range(24):
+        sayim = {"acik": 0, "riskli": 0, "kapali": 0}
+        riskler = []
+        eksik = 0
+        for yol in yollar:
+            try:
+                hava = get_hava_verisi(yol["hava_bolgesi"], saat, data)
+            except KeyError:
+                eksik += 1
+                continue
+            risk = hesapla_yol_riski(yol, hava, manuel_durumlar.get(yol["id"]))
+            sayim[risk["durum"]] += 1
+            riskler.append({
+                "id": yol["id"], "skor": risk["skor"], "durum": risk["durum"],
+                "gerekceler": risk["gerekceler"],
+            })
+        riskler.sort(key=lambda item: (-item["skor"], item["id"]))
+        takvim.append({
+            "saat": saat,
+            **sayim,
+            "veri_eksik_yol_sayisi": eksik,
+            "en_yuksek_riskli_yollar": riskler[:3],
+        })
+    return takvim
 
 
 def hesapla_guvenli_rota(
@@ -525,6 +586,27 @@ def get_api_risk(saat: str = Query("0")):
         yollar = hesapla_tum_yol_riskleri(conn, h, data)
         conn.close()
         return {"tarih": "2027-01-15", "saat": h, "yollar": yollar}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/risk-takvimi")
+def get_risk_takvimi(hava_bolgesi: Optional[str] = None):
+    try:
+        data = _hava_oku()
+        conn = get_db()
+        yollar = [dict(r) for r in conn.execute("SELECT * FROM yollar").fetchall()]
+        manuel_durumlar = _son_manuel_durumlar(conn)
+        conn.close()
+        if hava_bolgesi and hava_bolgesi != "Tümü":
+            yollar = [y for y in yollar if y["hava_bolgesi"] == hava_bolgesi]
+        return {
+            "tarih": "2027-01-15",
+            "hava_bolgesi": hava_bolgesi or "Tümü",
+            "saatler": hesapla_risk_takvimi(yollar, data, manuel_durumlar),
+        }
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except (ValueError, KeyError) as exc:
@@ -1061,6 +1143,44 @@ def index():
       cursor: pointer;
     }
     .kritik-item:hover { background: rgba(180, 83, 9, 0.25); }
+    .risk-chart {
+      display: flex;
+      align-items: flex-end;
+      gap: 3px;
+      height: 148px;
+      overflow-x: auto;
+      padding: 8px 4px 4px;
+      border-bottom: 1px solid var(--border);
+    }
+    .risk-hour {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+      min-width: 22px;
+      height: 100%;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+    }
+    .risk-hour:hover .risk-stack { outline: 2px solid #e2e8f0; }
+    .risk-hour.active .risk-hour-label { color: #fff; font-weight: 800; }
+    .risk-hour.active .risk-stack { outline: 2px solid #38bdf8; }
+    .risk-stack {
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+      width: 14px;
+      border-radius: 4px 4px 0 0;
+      overflow: hidden;
+      min-height: 2px;
+    }
+    .risk-open { background: #22c55e; }
+    .risk-warn { background: #f59e0b; }
+    .risk-closed { background: #ef4444; }
+    .risk-hour-label { font-size: 9px; color: var(--muted); }
 
     #toast-container {
       position: fixed;
@@ -1244,6 +1364,25 @@ def index():
         </p>
         <div id="kritikYolListe"></div>
       </div>
+      <div class="box">
+        <h3>24 Saatlik Yol Risk Takvimi</h3>
+        <p style="margin:0 0 8px 0;font-size:11.5px;color:var(--muted);">
+          Çubuklar yeşil/açık, sarı/riskli, kırmızı/kapalı yol sayısını gösterir. Saate tıklayarak haritayı o saate alabilirsiniz.
+        </p>
+        <div class="controls-row">
+          <select id="riskBolgeFilter" aria-label="Risk takvimi hava bölgesi">
+            <option value="Tümü">Tüm bölgeler</option>
+            <option value="Merkez">Merkez</option><option value="Tatvan">Tatvan</option>
+            <option value="Ahlat">Ahlat</option><option value="Adilcevaz">Adilcevaz</option>
+            <option value="Hizan">Hizan</option><option value="Mutki">Mutki</option>
+            <option value="Güroymak">Güroymak</option>
+          </select>
+          <button class="ghost" onclick="yukleRiskTakvimi()">Tahmini Yenile</button>
+        </div>
+        <div id="riskTakvimiGrafik" class="risk-chart" aria-label="24 saatlik risk grafiği">Veri yükleniyor...</div>
+        <div id="riskTakvimiOzet" class="detay-card"></div>
+        <div id="riskTakvimiYollar"></div>
+      </div>
     </div>
 
     <div id="tab-gecmis" class="tab-pane">
@@ -1284,6 +1423,7 @@ def index():
     let tumYerlesimler = {};
     let izoleIdSet = new Set();
     let seciliYerlesimId = null;
+    let riskTakvimiCache = [];
     const rotaCache = {};
     const renkHaritasi = { acik: '#22c55e', riskli: '#f59e0b', kapali: '#ef4444' };
 
@@ -1298,6 +1438,12 @@ def index():
       el.textContent = msg;
       c.appendChild(el);
       setTimeout(() => el.remove(), 3500);
+    }
+
+    function htmlEscape(value) {
+      return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      })[char]);
     }
 
     function sekmeAc(ad, btn) {
@@ -1328,6 +1474,65 @@ def index():
     async function saatDegisti() {
       await yukleFiltreliYollar();
       if (seciliYerlesimId) await detayGoster(seciliYerlesimId);
+      renderRiskTakvimi(riskTakvimiCache);
+    }
+
+    function riskSaatiniSec(saat) {
+      saatSecici.value = String(saat);
+      saatDegisti();
+    }
+
+    async function yukleRiskTakvimi() {
+      const grafik = document.getElementById('riskTakvimiGrafik');
+      grafik.textContent = '24 saatlik risk hesaplanıyor...';
+      const bolge = encodeURIComponent(document.getElementById('riskBolgeFilter').value);
+      try {
+        const res = await fetch(`/api/risk-takvimi?hava_bolgesi=${bolge}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        riskTakvimiCache = data.saatler || [];
+        renderRiskTakvimi(riskTakvimiCache);
+      } catch (e) {
+        grafik.textContent = `Risk takvimi alınamadı: ${e.message}`;
+        toast('Risk takvimi alınamadı', 'err');
+      }
+    }
+
+    function renderRiskTakvimi(saatler) {
+      if (!saatler || !saatler.length) return;
+      const grafik = document.getElementById('riskTakvimiGrafik');
+      const maxTotal = Math.max(1, ...saatler.map(s => s.acik + s.riskli + s.kapali));
+      const barMax = 108;
+      grafik.innerHTML = saatler.map(s => {
+        const openPx = Math.round(s.acik / maxTotal * barMax);
+        const warnPx = Math.round(s.riskli / maxTotal * barMax);
+        const closedPx = Math.round(s.kapali / maxTotal * barMax);
+        const totalPx = Math.max(2, openPx + warnPx + closedPx);
+        const label = `${String(s.saat).padStart(2, '0')}:00 • açık ${s.acik}, riskli ${s.riskli}, kapalı ${s.kapali}, eksik ${s.veri_eksik_yol_sayisi}`;
+        const active = Number(saatSecici.value) === s.saat ? ' active' : '';
+        return `<button class="risk-hour${active}" onclick="riskSaatiniSec(${s.saat})" title="${htmlEscape(label)}" aria-label="${htmlEscape(label)}">
+          <span class="risk-stack" style="height:${totalPx}px">
+            <span class="risk-closed" style="height:${closedPx}px"></span>
+            <span class="risk-warn" style="height:${warnPx}px"></span>
+            <span class="risk-open" style="height:${openPx}px"></span>
+          </span><span class="risk-hour-label">${String(s.saat).padStart(2, '0')}</span>
+        </button>`;
+      }).join('');
+      const seciliSaat = Number(saatSecici.value);
+      const secili = saatler.find(s => s.saat === seciliSaat) || saatler[0];
+      const enIyi = [...saatler].sort((a, b) =>
+        (a.veri_eksik_yol_sayisi - b.veri_eksik_yol_sayisi) ||
+        ((a.kapali + a.riskli) - (b.kapali + b.riskli)) ||
+        (a.kapali - b.kapali) || a.saat - b.saat
+      )[0];
+      document.getElementById('riskTakvimiOzet').innerHTML =
+        `<b>${String(secili.saat).padStart(2, '0')}:00 görünümü:</b> ${secili.acik} açık • ${secili.riskli} riskli • ${secili.kapali} kapalı` +
+        (secili.veri_eksik_yol_sayisi ? ` • ${secili.veri_eksik_yol_sayisi} yol için hava verisi eksik` : '') +
+        `<br/><span style="color:#93c5fd">En az riskli/kapalı yol toplamı: ${String(enIyi.saat).padStart(2, '0')}:00 (${enIyi.riskli} riskli, ${enIyi.kapali} kapalı).</span>`;
+      const top = secili.en_yuksek_riskli_yollar || [];
+      document.getElementById('riskTakvimiYollar').innerHTML = top.map(y =>
+        `<div class="kritik-item"><b>${htmlEscape(y.id)}</b> — skor ${y.skor} / ${htmlEscape(y.durum)}<br/><span style="color:#cbd5e1">${y.gerekceler.map(htmlEscape).join(' • ')}</span></div>`
+      ).join('') || '<div style="font-size:11px;color:#94a3b8">Bu saatte risk gerekçesi bulunan yol yok.</div>';
     }
 
     async function aracDegisti() {
@@ -1344,6 +1549,7 @@ def index():
       await yukleFiltreliYerlesimler();
       await yukleFiltreliYollar();
       await yukleGecmis();
+      await yukleRiskTakvimi();
     }
 
     async function yukleAnaliz() {
@@ -1503,13 +1709,14 @@ def index():
         if (!a || !b) continue;
 
         const noktalar = await getGercekYolNoktalari(a, b);
+        const gerekceMetni = (y.gerekceler || []).map(htmlEscape).join(' • ') || 'Belirgin puan artırıcı etken yok';
         L.polyline(noktalar, {
           color: renkHaritasi[y.durum] || '#94a3b8',
           weight: y.durum === 'kapali' ? 4.5 : 3.5,
           opacity: y.durum === 'kapali' ? 0.95 : 0.85,
           dashArray: y.durum === 'riskli' ? '7, 6' : null
         })
-        .bindPopup(`<b>${y.id}</b> (${y.baslangic} ↔ ${y.bitis})<br/>Durum: <b>${y.durum}</b> (Skor: ${y.skor ?? '-'})<br/>Tip: ${y.tip}<br/>Uzunluk: ${y.uzunluk_km} km<br/>Max Rakım: ${y.en_yuksek_rakim_m}m`)
+        .bindPopup(`<b>${y.id}</b> (${y.baslangic} ↔ ${y.bitis})<br/>Durum: <b>${y.durum}</b> (Skor: ${y.skor ?? '-'})<br/>Tip: ${y.tip}<br/>Uzunluk: ${y.uzunluk_km} km<br/>Max Rakım: ${y.en_yuksek_rakim_m}m<br/><b>Risk gerekçesi:</b> ${gerekceMetni}`)
         .on('click', () => { document.getElementById('seciliYolId').value = y.id; })
         .addTo(layerGroup);
       }
@@ -1538,6 +1745,7 @@ def index():
       await yukleFiltreliYerlesimler();
       await yukleFiltreliYollar();
       await yukleGecmis();
+      await yukleRiskTakvimi();
     }
 
     async function s1Sifirla() {
@@ -1550,6 +1758,7 @@ def index():
       await yukleFiltreliYerlesimler();
       await yukleFiltreliYollar();
       await yukleGecmis();
+      await yukleRiskTakvimi();
     }
 
     async function durumGuncelle() {
@@ -1571,6 +1780,7 @@ def index():
       await yukleFiltreliYerlesimler();
       await yukleFiltreliYollar();
       await yukleGecmis();
+      await yukleRiskTakvimi();
     }
 
     async function yukleGecmis() {
@@ -1592,6 +1802,7 @@ def index():
     ['yolDurumFilter', 'yolTipFilter', 'yolBolgeFilter'].forEach(id =>
       document.getElementById(id).addEventListener('change', yukleFiltreliYollar)
     );
+    document.getElementById('riskBolgeFilter').addEventListener('change', yukleRiskTakvimi);
 
     yukleHepsi();
   </script>
